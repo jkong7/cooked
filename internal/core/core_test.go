@@ -112,8 +112,12 @@ func TestDueAndJudging(t *testing.T) {
 	if len(d) != 1 || d[0].Code != m.Code || d[0].Turn != 0 {
 		t.Fatalf("due = %+v", d)
 	}
-	f.playOut(t, m)
-	f.now = f.now.Add(VoteTime)
+	m, err := f.s.Post(f.ctx, m.Code, "a", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = f.finishFrom(t, m, 1)
+	f.now = m.Deadline
 	ok, _ := f.s.BeginJudging(f.ctx, m.Code)
 	again, _ := f.s.BeginJudging(f.ctx, m.Code)
 	if !ok || again {

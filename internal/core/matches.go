@@ -267,10 +267,11 @@ func (s *Store) Match(ctx context.Context, code string) (Match, error) {
 
 func (s *Store) Post(ctx context.Context, code string, side string, turn int, text string) (Match, error) {
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		var id int64
+		var id, deadlineMS int64
 		var status string
 		var cur int
-		if err := tx.QueryRowContext(ctx, `SELECT id, status, turn FROM matches WHERE code = ?`, code).Scan(&id, &status, &cur); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT id, status, turn, deadline FROM matches WHERE code = ?`, code).
+			Scan(&id, &status, &cur, &deadlineMS); err != nil {
 			return notFound(err)
 		}
 		if status != "live" {
@@ -280,6 +281,9 @@ func (s *Store) Post(ctx context.Context, code string, side string, turn int, te
 			return ErrNotYours
 		}
 		now := s.Now()
+		if text != "" && now.UnixMilli() >= deadlineMS {
+			return ErrState
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO turns (match_id, idx, side, text, created_at) VALUES (?, ?, ?, ?, ?)`,
 			id, cur, side, text, now.UnixMilli()); err != nil {
 			return err
@@ -302,19 +306,27 @@ func (s *Store) Vote(ctx context.Context, code string, userID int64, side string
 	if side != "a" && side != "b" {
 		return Match{}, ErrInvalid
 	}
-	m, err := s.Match(ctx, code)
+	var m Match
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		m, err = scanMatch(tx.QueryRowContext(ctx, `SELECT `+matchCols+matchFrom+` WHERE m.code = ?`, code))
+		if err != nil {
+			return notFound(err)
+		}
+		now := s.ms()
+		if (m.Status != "live" && m.Status != "voting") ||
+			(m.Status == "voting" && now >= m.Deadline.UnixMilli()) {
+			return ErrState
+		}
+		if m.SideOf(userID) != "" {
+			return ErrForbidden
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO votes (match_id, user_id, side, updated_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT(match_id, user_id) DO UPDATE SET side = excluded.side, updated_at = excluded.updated_at`,
+			m.ID, userID, side, now)
+		return err
+	})
 	if err != nil {
-		return m, err
-	}
-	if m.Status != "live" && m.Status != "voting" {
-		return m, ErrState
-	}
-	if m.SideOf(userID) != "" {
-		return m, ErrForbidden
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO votes (match_id, user_id, side, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(match_id, user_id) DO UPDATE SET side = excluded.side, updated_at = excluded.updated_at`,
-		m.ID, userID, side, s.ms()); err != nil {
 		return m, err
 	}
 	return s.Match(ctx, code)
