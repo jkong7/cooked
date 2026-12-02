@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"time"
 
@@ -223,7 +224,7 @@ func (e *Engine) kick(m core.Match) {
 	if !m.BotTurn() {
 		return
 	}
-	key := m.Code + ":bot"
+	key := m.Code + ":bot:" + strconv.Itoa(m.Turn)
 	if !e.claim(key) {
 		return
 	}
@@ -249,6 +250,7 @@ func (e *Engine) kick(m core.Match) {
 }
 
 func (e *Engine) Tick(ctx context.Context) {
+	e.resumeJudging(ctx)
 	due, err := e.Store.Due(ctx)
 	if err != nil {
 		e.Log.Warn("due", "err", err)
@@ -284,8 +286,14 @@ func (e *Engine) judge(code string) {
 			e.Log.Warn("judge load", "match", code, "err", err)
 			return
 		}
+		if m.Status != "judging" {
+			return
+		}
 		e.publish(m, "judging")
-		v, err := e.Brain.Judge(ctx, m.Debate())
+		// Leave time to persist a local verdict if the AI call times out.
+		judgeCtx, cancelJudge := context.WithTimeout(ctx, 55*time.Second)
+		v, err := e.Brain.Judge(judgeCtx, m.Debate())
+		cancelJudge()
 		if err != nil {
 			v, _ = ai.Local{}.Judge(ctx, m.Debate())
 		}
@@ -298,15 +306,19 @@ func (e *Engine) judge(code string) {
 	}()
 }
 
-func (e *Engine) Recover(ctx context.Context) {
+func (e *Engine) resumeJudging(ctx context.Context) {
 	codes, err := e.Store.Judging(ctx)
 	if err != nil {
-		e.Log.Warn("recover", "err", err)
+		e.Log.Warn("load judging matches", "err", err)
 		return
 	}
 	for _, c := range codes {
 		e.judge(c)
 	}
+}
+
+func (e *Engine) Recover(ctx context.Context) {
+	e.resumeJudging(ctx)
 	live, _ := e.Store.Live(ctx, 500)
 	for _, m := range live {
 		if full, err := e.Store.Match(ctx, m.Code); err == nil {
